@@ -36,6 +36,15 @@ jobs:
       # 使用 xvfb-run 模拟有头环境运行
       run: xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" node action_renew.js
 
+    - name: Keep scheduled workflows active
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        printf 'Last renewal check (UTC): %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" > .github/last-renewal-check.txt
+        git add .github/last-renewal-check.txt
+        git diff --cached --quiet || git commit -m "chore: record scheduled renewal check"
+        git push
+
     - name: Upload Screenshots
       if: always()
       uses: actions/upload-artifact@v4
