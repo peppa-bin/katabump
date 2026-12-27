@@ -70,6 +70,34 @@ if (HTTP_PROXY) {
     }
 }
 
+// --- 会话 Cookie 配置（绕过登录页 Turnstile）---
+// GitHub Actions Secret: KATABUMP_COOKIES = {"ua": "<浏览器 UA>", "cookies": [{name,value,domain,path,expires,secure,httpOnly}, ...]}
+// 登录页有 Cloudflare Turnstile，机房 IP 基本过不去；直接注入已登录的会话 cookie 就不用碰登录页。
+// 面板会话与 UA 绑定，所以 cookie 必须和抓取它的浏览器 UA 一起用。
+let COOKIE_CFG = null;
+try {
+    if (process.env.KATABUMP_COOKIES) {
+        const parsed = JSON.parse(process.env.KATABUMP_COOKIES);
+        if (parsed && Array.isArray(parsed.cookies) && parsed.cookies.length) {
+            COOKIE_CFG = parsed;
+            parsed.cookies.forEach(c => {
+                if (c.value && c.value.length > 2) console.log(`::add-mask::${c.value}`);
+            });
+            console.log(`[会话] 已加载 ${parsed.cookies.length} 个 cookie，将跳过登录页`);
+        }
+    }
+} catch (e) {
+    console.log('[会话] KATABUMP_COOKIES 解析失败:', e.message);
+}
+if (!COOKIE_CFG) console.log('[会话] 未配置 KATABUMP_COOKIES，走账号密码登录');
+
+function toPwCookie(c) {
+    return {
+        name: c.name, value: c.value, domain: c.domain, path: c.path || '/',
+        expires: c.expires, secure: !!c.secure, httpOnly: !!c.httpOnly, sameSite: 'Lax'
+    };
+}
+
 // --- INJECTED_SCRIPT ---
 const INJECTED_SCRIPT = `
 (function() {
@@ -192,6 +220,8 @@ async function launchChrome() {
     }
     // 添加针对 Linux 环境的额外稳定性参数
     args.push('--disable-dev-shm-usage'); // 避免共享内存不足
+    // 会话 cookie 与 UA 绑定：启动时就指定抓取它的浏览器 UA
+    if (COOKIE_CFG && COOKIE_CFG.ua) args.push(`--user-agent=${COOKIE_CFG.ua}`);
 
 
     const chrome = spawn(CHROME_PATH, args, {
@@ -288,6 +318,37 @@ async function attemptTurnstileCdp(page) {
     return false;
 }
 
+// 用 CDP 把页面 UA 设成抓取会话 cookie 的浏览器 UA。
+// Firefox 不带 Client Hints（sec-ch-ua / navigator.userAgentData），品牌列表置空保持一致。
+async function applySessionUserAgent(page) {
+    if (!COOKIE_CFG || !COOKIE_CFG.ua) return;
+    const base = {
+        userAgent: COOKIE_CFG.ua,
+        acceptLanguage: 'zh-CN,zh;q=0.8,en-US;q=0.5,en;q=0.3',
+        platform: 'Win32'
+    };
+    let client;
+    try { client = await page.context().newCDPSession(page); } catch (e) { return; }
+    try {
+        try {
+            await client.send('Emulation.setUserAgentOverride', Object.assign({}, base, {
+                userAgentMetadata: {
+                    brands: [], fullVersionList: [], platform: 'Windows', platformVersion: '10.0.0',
+                    architecture: 'x86', model: '', mobile: false
+                }
+            }));
+        } catch (e) {
+            await client.send('Emulation.setUserAgentOverride', base);
+        }
+    } catch (e) {
+        console.log('[会话] UA 覆写失败:', e.message);
+    }
+    // 覆写是绑定在 CDP 会话上的，detach 后会失效，所以保持会话存活
+    UA_SESSIONS.push(client);
+}
+
+const UA_SESSIONS = [];
+
 (async () => {
     const users = getUsers();
     if (users.length === 0) {
@@ -340,6 +401,18 @@ async function attemptTurnstileCdp(page) {
     await page.addInitScript(INJECTED_SCRIPT);
     console.log('注入脚本已添加。');
 
+    if (COOKIE_CFG) {
+        try {
+            // 先清掉 profile 里可能残留的旧会话 cookie，避免同名 cookie 冲突
+            await context.clearCookies();
+            await context.addCookies(COOKIE_CFG.cookies.map(toPwCookie));
+            console.log('[会话] cookie 已注入。');
+        } catch (e) {
+            console.log('[会话] cookie 注入失败，将回退到账号密码登录:', e.message);
+            COOKIE_CFG = null;
+        }
+    }
+
     for (let i = 0; i < users.length; i++) {
         const user = users[i];
         console.log(`\n=== 正在处理用户 ${i + 1}/${users.length} ===`); // 隐去具体邮箱 logging
@@ -350,84 +423,102 @@ async function attemptTurnstileCdp(page) {
                 // Context credentials apply
                 await page.addInitScript(INJECTED_SCRIPT);
             }
+            await applySessionUserAgent(page);
 
-            // --- 登录逻辑 (简略版，逻辑一致) ---
-            if (page.url().includes('dashboard')) {
-                await page.goto('https://dashboard.katabump.com/auth/logout');
-                await page.waitForTimeout(2000);
+            // --- 登录逻辑：优先用会话 cookie 直接进面板，失效才走账号密码 ---
+            let cookieLoginOk = false;
+            if (COOKIE_CFG) {
+                console.log('[会话] 使用 cookie 直接打开面板（跳过登录页）...');
+                await page.goto('https://dashboard.katabump.com/dashboard', { waitUntil: 'domcontentloaded' });
+                await page.waitForTimeout(4000);
+                if (page.url().includes('/auth/login')) {
+                    console.log('[会话] ⚠️ 会话 cookie 已失效（被重定向到登录页），回退到账号密码登录...');
+                    try { await context.clearCookies(); } catch (e) { }
+                } else {
+                    cookieLoginOk = true;
+                    console.log('[会话] ✅ cookie 登录态有效: ' + page.url().slice(0, 100));
+                }
             }
-            // 总是先去登录页
-            await page.goto('https://dashboard.katabump.com/auth/login');
-            await page.waitForTimeout(2000);
-            if (page.url().includes('dashboard')) {
-                // 如果登出没成功，再次登出
-                await page.goto('https://dashboard.katabump.com/auth/logout');
-                await page.waitForTimeout(2000);
+
+            if (!cookieLoginOk) {
+            // --- 账号密码登录（登录页有 Turnstile，机房 IP 多半过不去，仅作兜底） ---
+                if (page.url().includes('dashboard')) {
+                    await page.goto('https://dashboard.katabump.com/auth/logout');
+                    await page.waitForTimeout(2000);
+                }
+                // 总是先去登录页
                 await page.goto('https://dashboard.katabump.com/auth/login');
-            }
-
-            console.log('正在输入凭据...');
-            try {
-                const emailInput = page.getByRole('textbox', { name: 'Email' });
-                await emailInput.waitFor({ state: 'visible', timeout: 5000 });
-                await emailInput.fill(user.username);
-                const pwdInput = page.getByRole('textbox', { name: 'Password' });
-                await pwdInput.fill(user.password);
-                await page.waitForTimeout(500);
-
-                // --- Cloudflare Turnstile Bypass for Login ---
-                console.log('   >> 正在登录前检查 Turnstile (使用 CDP 绕过)...');
-                let cdpClickResult = false;
-                for (let findAttempt = 0; findAttempt < 15; findAttempt++) {
-                    cdpClickResult = await attemptTurnstileCdp(page);
-                    if (cdpClickResult) break;
-                    await page.waitForTimeout(1000);
+                await page.waitForTimeout(2000);
+                if (page.url().includes('dashboard')) {
+                    // 如果登出没成功，再次登出
+                    await page.goto('https://dashboard.katabump.com/auth/logout');
+                    await page.waitForTimeout(2000);
+                    await page.goto('https://dashboard.katabump.com/auth/login');
                 }
 
-                if (cdpClickResult) {
-                    console.log('   >> 登录 CDP 点击生效。正在等待最多 10秒 Cloudflare 成功标志...');
-                    for (let waitSec = 0; waitSec < 10; waitSec++) {
-                        const frames = page.frames();
-                        let isSuccess = false;
-                        for (const f of frames) {
-                            if (f.url().includes('cloudflare')) {
-                                try {
-                                    if (await f.getByText('Success!', { exact: false }).isVisible({ timeout: 500 })) {
-                                        isSuccess = true;
-                                        break;
-                                    }
-                                } catch (e) { }
-                            }
-                        }
-                        if (isSuccess) {
-                            console.log('   >> 登录前 Turnstile 验证成功。');
-                            break;
-                        }
+                console.log('正在输入凭据...');
+                try {
+                    const emailInput = page.getByRole('textbox', { name: 'Email' });
+                    await emailInput.waitFor({ state: 'visible', timeout: 5000 });
+                    await emailInput.fill(user.username);
+                    const pwdInput = page.getByRole('textbox', { name: 'Password' });
+                    await pwdInput.fill(user.password);
+                    await page.waitForTimeout(500);
+
+                    // --- Cloudflare Turnstile Bypass for Login ---
+                    console.log('   >> 正在登录前检查 Turnstile (使用 CDP 绕过)...');
+                    let cdpClickResult = false;
+                    for (let findAttempt = 0; findAttempt < 15; findAttempt++) {
+                        cdpClickResult = await attemptTurnstileCdp(page);
+                        if (cdpClickResult) break;
                         await page.waitForTimeout(1000);
                     }
-                } else {
-                    console.log('   >> 登录前未检测到或未点击 Turnstile，继续操作...');
-                }
-                // --------------------------------------------
 
-                await page.getByRole('button', { name: 'Login', exact: true }).click();
-
-                // User Request: Check for incorrect password
-                try {
-                    const errorMsg = page.getByText('Incorrect password or no account');
-                    if (await errorMsg.isVisible({ timeout: 3000 })) {
-                        console.error(`   >> ❌ 登录失败: 用户 ${user.username} 账号或密码错误`);
-                        const failShotPath = path.join(photoDir, `${safeUsername}.png`);
-                        try { await page.screenshot({ path: failShotPath, fullPage: true }); } catch (e) { }
-
-                        await sendTelegramMessage(`❌ *登录失败*\n用户: ${user.username}\n原因: 账号或密码错误`, failShotPath);
-
-                        continue;
+                    if (cdpClickResult) {
+                        console.log('   >> 登录 CDP 点击生效。正在等待最多 10秒 Cloudflare 成功标志...');
+                        for (let waitSec = 0; waitSec < 10; waitSec++) {
+                            const frames = page.frames();
+                            let isSuccess = false;
+                            for (const f of frames) {
+                                if (f.url().includes('cloudflare')) {
+                                    try {
+                                        if (await f.getByText('Success!', { exact: false }).isVisible({ timeout: 500 })) {
+                                            isSuccess = true;
+                                            break;
+                                        }
+                                    } catch (e) { }
+                                }
+                            }
+                            if (isSuccess) {
+                                console.log('   >> 登录前 Turnstile 验证成功。');
+                                break;
+                            }
+                            await page.waitForTimeout(1000);
+                        }
+                    } else {
+                        console.log('   >> 登录前未检测到或未点击 Turnstile，继续操作...');
                     }
-                } catch (e) { }
+                    // --------------------------------------------
 
-            } catch (e) {
-                console.log('登录错误:', e.message);
+                    await page.getByRole('button', { name: 'Login', exact: true }).click();
+
+                    // User Request: Check for incorrect password
+                    try {
+                        const errorMsg = page.getByText('Incorrect password or no account');
+                        if (await errorMsg.isVisible({ timeout: 3000 })) {
+                            console.error(`   >> ❌ 登录失败: 用户 ${user.username} 账号或密码错误`);
+                            const failShotPath = path.join(photoDir, `${safeUsername}.png`);
+                            try { await page.screenshot({ path: failShotPath, fullPage: true }); } catch (e) { }
+
+                            await sendTelegramMessage(`❌ *登录失败*\n用户: ${user.username}\n原因: 账号或密码错误`, failShotPath);
+
+                            continue;
+                        }
+                    } catch (e) { }
+
+                } catch (e) {
+                    console.log('登录错误:', e.message);
+                }
             }
 
             console.log('正在寻找服务器链接...');
@@ -449,6 +540,11 @@ async function attemptTurnstileCdp(page) {
                     if (!require('fs').existsSync(photoDirFail)) require('fs').mkdirSync(photoDirFail, { recursive: true });
                     await page.screenshot({ path: require('path').join(photoDirFail, 'no_server_link.png'), fullPage: true });
                 } catch (e2) { console.log('  诊断输出失败: ' + e2.message); }
+                if (COOKIE_CFG) {
+                    await sendTelegramMessage('🔑 *KataBump 会话 cookie 失效*' + String.fromCharCode(10)
+                        + '自动续期无法跳过登录页（Turnstile 机房 IP 过不去）。' + String.fromCharCode(10)
+                        + '请在 Firefox 登录 dashboard.katabump.com 后重新写入 secret KATABUMP_COOKIES。');
+                }
                 continue;
             }
 
