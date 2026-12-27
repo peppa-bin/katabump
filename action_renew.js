@@ -440,6 +440,15 @@ async function attemptTurnstileCdp(page) {
                 await serverLink.click();
             } catch (e) {
                 console.log('未找到服务器链接。');
+                try {
+                    console.log('  当前 url: ' + (page.url() || '').slice(0, 140));
+                    console.log('  当前 title: ' + ((await page.title()) || '').slice(0, 80));
+                    const body = ((await page.locator('body').innerText()) || '').replace(/\s+/g, ' ').slice(0, 400);
+                    console.log('  页面文本: ' + body);
+                    const photoDirFail = path.join(process.cwd(), 'screenshots');
+                    if (!fs.existsSync(photoDirFail)) fs.mkdirSync(photoDirFail, { recursive: true });
+                    await page.screenshot({ path: path.join(photoDirFail, 'no_server_link.png'), fullPage: true });
+                } catch (e2) { console.log('  诊断输出失败: ' + e2.message); }
                 continue;
             }
 
