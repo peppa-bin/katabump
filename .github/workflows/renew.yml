@@ -36,6 +36,8 @@ jobs:
         # 将 USERS_JSON 配置在 GitHub Repository Secrets 中
         # 格式: [{"username": "xxx", "password": "xxx"}, ...]
         USERS_JSON: ${{ secrets.USERS_JSON }}
+        # 已登录的会话 cookie + UA（JSON），有则跳过登录页 Turnstile；失效时自动回退账号密码登录
+        KATABUMP_COOKIES: ${{ secrets.KATABUMP_COOKIES }}
         HTTP_PROXY: ${{ secrets.HTTP_PROXY }}
         TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
