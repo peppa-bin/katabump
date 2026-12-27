@@ -430,13 +430,16 @@ async function attemptTurnstileCdp(page) {
                 console.log('登录错误:', e.message);
             }
 
-            console.log('正在寻找 "See" 链接...');
+            console.log('正在寻找服务器链接...');
+            // 面板语言可被改成任意语言（英文 See / 中文 查看 / 法文 Voir ...），
+            // 所以按 href 里的 /servers/edit 定位，不按链接文字定位。
             try {
-                await page.getByRole('link', { name: 'See' }).first().waitFor({ timeout: 15000 });
+                const serverLink = page.locator('a[href*="/servers/edit"]').first();
+                await serverLink.waitFor({ state: 'visible', timeout: 15000 });
                 await page.waitForTimeout(1000);
-                await page.getByRole('link', { name: 'See' }).first().click();
+                await serverLink.click();
             } catch (e) {
-                console.log('未找到 "See" 按钮。');
+                console.log('未找到服务器链接。');
                 continue;
             }
 
@@ -450,7 +453,7 @@ async function attemptTurnstileCdp(page) {
                 // 我们直接开始寻找 Renew 按钮
                 console.log(`\n[尝试 ${attempt}/20] 正在寻找 Renew 按钮...`);
 
-                const renewBtn = page.getByRole('button', { name: 'Renew', exact: true }).first();
+                const renewBtn = page.locator('button[data-bs-target="#renew-modal"]').first();
                 try {
                     // 稍微等待一下，防止页面刚刷新还没渲染出来
                     await renewBtn.waitFor({ state: 'visible', timeout: 5000 });
@@ -466,8 +469,8 @@ async function attemptTurnstileCdp(page) {
                         continue;
                     }
 
-                    // 准备点击模态框中的确认 Renew 按钮
-                    const confirmBtn = modal.getByRole('button', { name: 'Renew' });
+                    // 准备点击模态框中的确认续期按钮（按 type=submit 定位，不依赖按钮文字语言）
+                    const confirmBtn = modal.locator('button[type="submit"]').first();
                     try {
                         await confirmBtn.waitFor({ state: 'visible', timeout: 3000 });
                     } catch (e) { }
@@ -479,9 +482,10 @@ async function attemptTurnstileCdp(page) {
                         try {
                             const startVerifyTime = Date.now();
                             while (Date.now() - startVerifyTime < 5000) {
-                                // 检查 URL 或页面中的未到期提示 (如: You can't renew your server yet...)
+                                // 检查 URL 或页面中的未到期提示（语言无关：renew-error 参数 /
+                                // 英文 "You can't renew..." / 中文 "还不能续期"）
                                 const currentUrl = page.url();
-                                const notTimeLoc = page.getByText("You can't renew your server yet");
+                                const notTimeLoc = page.getByText(/You can't renew your server yet|还不能续期|还不能續期/i);
                                 const isNotTime = currentUrl.includes('renew-error') || await notTimeLoc.isVisible().catch(() => false);
 
                                 if (isNotTime) {
@@ -491,7 +495,8 @@ async function attemptTurnstileCdp(page) {
                                     try {
                                         if (await notTimeLoc.first().isVisible({ timeout: 1000 })) {
                                             const text = await notTimeLoc.first().innerText();
-                                            const match = text.match(/as of\s+([^\(\n\r]+)/i);
+                                            const match = text.match(/(?:as of|可从|可从|从)\s*([^\(（\n\r]+)/i)
+                                                || text.match(/(\d{1,2}\s+\w+\s*(?:\d{4})?)/);
                                             if (match) dateStr = match[1].trim();
                                         }
                                     } catch (e) { }
@@ -501,7 +506,8 @@ async function attemptTurnstileCdp(page) {
                                         try {
                                             const rawUrlText = currentUrl.replace(/\+/g, ' ');
                                             const decodedUrl = decodeURIComponent(rawUrlText);
-                                            const matchUrl = decodedUrl.match(/as of\s+([^\(\n\r&]+)/i);
+                                            const matchUrl = decodedUrl.match(/(?:as of|可从|从)\s*([^\(\n\r&]+)/i)
+                                                || decodedUrl.match(/(\d{1,2}\s+\w+\s*(?:\d{4})?)/);
                                             if (matchUrl) dateStr = matchUrl[1].trim();
                                         } catch (e) { }
                                     }
@@ -521,14 +527,14 @@ async function attemptTurnstileCdp(page) {
 
                                     renewSuccess = true; // 标记完成，跳出重试
                                     try {
-                                        const closeBtn = modal.getByRole('button', { name: 'Close' });
+                                        const closeBtn = modal.locator('.btn-secondary, [data-bs-dismiss="modal"]').first();
                                         if (await closeBtn.isVisible()) await closeBtn.click();
                                     } catch (e) { }
                                     break;
                                 }
 
-                                // 检查是否有验证码错误提示
-                                if (await page.getByText('Please complete the captcha to continue').isVisible().catch(() => false)) {
+                                // 检查是否有验证码错误提示（语言无关：Turnstile 与 ALTCHA 两种）
+                                if (await page.getByText(/Please complete the captcha|请完成验证|验证码/i).isVisible().catch(() => false)) {
                                     console.log('   >> ⚠️ 检测到错误: "Please complete the captcha". 需要进行 Turnstile 验证.');
                                     hasCaptchaError = true;
                                     break;
